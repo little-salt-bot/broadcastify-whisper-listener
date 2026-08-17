@@ -141,6 +141,10 @@ def extract_pcm(name, args):
 
     Returns (frames_bytes, rate, channels, sampwidth) or None on error.
     Uses 'offset'/'length' (byte mode) or 'start'/'end' (time mode) from args.
+
+    Reads raw bytes directly instead of wave.readframes — the currently-open
+    chunk has data size = 0 in its header (patched on close), so the wave
+    module would return 0 frames for a file that's actively being written.
     """
     if not RECORD_DIR or "/" in name or os.path.basename(name) != name:
         return None
@@ -148,39 +152,47 @@ def extract_pcm(name, args):
     if not os.path.exists(p):
         return None
 
+    # Read header params with wave, but compute frame count from actual file size
     with wave.open(p, "rb") as wf:
         rate = wf.getframerate()
         channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
+    frame_size = sampwidth * channels
+    actual_data_bytes = os.path.getsize(p) - 44  # subtract WAV header
+    total_frames = max(0, actual_data_bytes // frame_size)
 
-        if "offset" in args:
-            try:
-                byte_off = int(args.get("offset", 0))
-                byte_len = int(args.get("length", 64000))
-            except ValueError:
-                return None
-            frame_size = sampwidth * channels
-            wf.setpos(byte_off // frame_size)
-            total_frames = wf.getnframes()
-            n_frames = min(byte_len // frame_size, total_frames - (byte_off // frame_size))
-            frames = wf.readframes(n_frames)
-        else:
-            try:
-                start = max(0, float(args.get("start", 0)))
-                end = float(args.get("end", start + 4))
-            except ValueError:
-                return None
-            if end <= start:
-                return None
-            total = wf.getnframes()
-            duration = total / rate
-            start_frame = int(min(start, duration) * rate)
-            end_frame = int(min(end, duration) * rate)
-            if end_frame <= start_frame:
-                end_frame = min(start_frame + int(4 * rate), total)
-                start_frame = max(0, end_frame - int(4 * rate))
-            wf.setpos(start_frame)
-            frames = wf.readframes(end_frame - start_frame)
+    if "offset" in args:
+        try:
+            byte_off = int(args.get("offset", 0))
+            byte_len = int(args.get("length", 64000))
+        except ValueError:
+            return None
+        start_frame = byte_off // frame_size
+        n_frames = min(byte_len // frame_size, total_frames - start_frame)
+        if n_frames <= 0 or start_frame >= total_frames:
+            return None
+        with open(p, "rb") as f:
+            f.seek(44 + start_frame * frame_size)
+            frames = f.read(n_frames * frame_size)
+    else:
+        try:
+            start = max(0, float(args.get("start", 0)))
+            end = float(args.get("end", start + 4))
+        except ValueError:
+            return None
+        if end <= start:
+            return None
+        duration = total_frames / rate
+        start_frame = int(min(start, duration) * rate)
+        end_frame = int(min(end, duration) * rate)
+        if end_frame <= start_frame:
+            end_frame = min(start_frame + int(4 * rate), total_frames)
+            start_frame = max(0, end_frame - int(4 * rate))
+        if end_frame <= start_frame or start_frame >= total_frames:
+            return None
+        with open(p, "rb") as f:
+            f.seek(44 + start_frame * frame_size)
+            frames = f.read((end_frame - start_frame) * frame_size)
 
     return (frames, rate, channels, sampwidth)
 
@@ -340,6 +352,9 @@ HTML = """
     const ptime = document.getElementById('ptime');
     const vbtn = document.getElementById('vbtn');
     const vresult = document.getElementById('vresult');
+    const feedNames = {};
+    {% for f in feeds %}feedNames["{{ f.id }}"] = "{{ f.name }}";
+    {% endfor %}
     let page = 0;
     let audioCtx = null;
     let currentSrc = null;
@@ -579,12 +594,19 @@ HTML = """
       const recs = await res.json();
       const recList = document.getElementById('recList');
       if (!recList) return;
-      recList.innerHTML = recs.length ? recs.map(r => `
-        <li>
-          <div>${r.name} <span class="rec-meta">(${(r.size/1024).toFixed(0)} KB)</span></div>
+      recList.innerHTML = recs.length ? recs.map(r => {
+        // feed_40761_20260817_0900.wav -> "Lynchburg Fire 09:00"
+        const pm = r.name.match(/feed_(\\d+)_(\\d{4})(\\d{2})(\\d{2})_(\\d{2})(\\d{2})\\.wav$/);
+        let label = r.name;
+        if (pm) {
+          const feedName = feedNames[pm[1]] || ('Feed ' + pm[1]);
+          label = `${feedName} ${pm[5]}:${pm[6]}`;
+        }
+        return `<li>
+          <div>${label} <span class="rec-meta">(${(r.size/1024).toFixed(0)} KB)</span></div>
           <audio controls preload="none" src="${r.url}"></audio>
-        </li>
-      `).join('') : '<li class="empty">No recordings for this date</li>';
+        </li>`;
+      }).join('') : '<li class="empty">No recordings for this date</li>';
     }
 
     refresh();
