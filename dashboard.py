@@ -243,7 +243,8 @@ def verify_clip(name):
         return jsonify({"text": "", "confidence": 0})
 
     model = get_large_model()
-    segments, _ = model.transcribe(samples, beam_size=5, vad_filter=True)
+    segments, _ = model.transcribe(samples, beam_size=1, vad_filter=True,
+                                   vad_parameters={'threshold': 0.5, 'min_silence_duration_ms': 500})
     segs = list(segments)
     text = " ".join(s.text.strip() for s in segs).strip()
 

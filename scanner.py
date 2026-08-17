@@ -223,12 +223,13 @@ def main():
     os.makedirs(args.log_dir, exist_ok=True)
 
     model = WhisperModel(args.model, device=args.device, compute_type="int8")
-    vad = webrtcvad.Vad(2)
+    vad = webrtcvad.Vad(1)  # sensitivity 1 (less aggressive on noise)
 
     def transcribe(feed_id: int, audio: bytes, stream_ts: datetime.datetime,
                    rec_chunk: str = None, rec_offset: int = 0):
         samples = np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
-        segments, _ = model.transcribe(samples, beam_size=5, vad_filter=True)
+        segments, _ = model.transcribe(samples, beam_size=1, vad_filter=True,
+                                       vad_parameters={'threshold': 0.5, 'min_silence_duration_ms': 500})
         segs = list(segments)
         text = " ".join(s.text.strip() for s in segs).strip()
         # Confidence: whisper exposes avg_logprob (per-token, closer to 0 =
