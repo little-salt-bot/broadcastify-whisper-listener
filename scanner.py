@@ -3,10 +3,13 @@
 
 Broadcastify now serves audio as HLS and requires HTTP/2 (HTTP/1.1 gets 403).
 So we fetch the m3u8 + .ts segments with httpx (HTTP/2), decode them locally
-with ffmpeg (stdin, no network), and run VAD + Whisper per transmission.
+with PyAV (in-process), and run VAD + Whisper per transmission.
 
 Multiple feeds share a single Whisper model in memory (one model, N feeds),
 so adding feeds costs little RAM beyond the per-feed audio buffers.
+
+Transcriptions run in a thread pool so one slow Whisper call doesn't block
+the other feeds.
 
 Usage:
     pip install faster-whisper webrtcvad-wheels numpy httpx[http2]
@@ -22,6 +25,7 @@ import os
 import struct
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import av
 import httpx
@@ -225,11 +229,15 @@ def main():
     model = WhisperModel(args.model, device=args.device, compute_type="int8")
     vad = webrtcvad.Vad(1)  # sensitivity 1 (less aggressive on noise)
 
+    # Thread pool for transcriptions — feeds keep polling while Whisper works
+    executor = ThreadPoolExecutor(max_workers=2)
+
     def transcribe(feed_id: int, audio: bytes, stream_ts: datetime.datetime,
                    rec_chunk: str = None, rec_offset: int = 0):
         samples = np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
         segments, _ = model.transcribe(samples, beam_size=1, vad_filter=True,
-                                       vad_parameters={'threshold': 0.5, 'min_silence_duration_ms': 500})
+                                       vad_parameters={'threshold': 0.5,
+                                                      'min_silence_duration_ms': 500})
         segs = list(segments)
         text = " ".join(s.text.strip() for s in segs).strip()
         # Confidence: whisper exposes avg_logprob (per-token, closer to 0 =
@@ -298,7 +306,6 @@ def main():
 
                 pcm = decode_pcm(seg_data)
                 if not pcm:
-                    print(f"feed {feed_id} WARN: decoded 0 bytes", flush=True)
                     continue
                 if recorder:
                     recorder.write(feeds[feed_id], feed_id, pcm)
@@ -322,14 +329,18 @@ def main():
                         st["speech"] += frame
                         st["silence_frames"] += 1
                         if st["silence_frames"] * FRAME_MS >= args.silence_ms:
-                            transcribe(feed_id, st["speech"], st["tx_start_ts"],
-                                       st["tx_start_chunk"], st["tx_start_offset"])
+                            # Submit transcription to thread pool — don't block the loop
+                            audio = st["speech"]
+                            ts = st["tx_start_ts"]
+                            chunk = st["tx_start_chunk"]
+                            offset = st["tx_start_offset"]
                             st["speech"] = b""
                             st["in_tx"] = False
                             st["silence_frames"] = 0
                             st["tx_start_ts"] = None
                             st["tx_start_chunk"] = None
                             st["tx_start_offset"] = 0
+                            executor.submit(transcribe, feed_id, audio, ts, chunk, offset)
 
                 # keep seen bounded (evict oldest entries)
                 while len(st["seen"]) > 200:
@@ -340,6 +351,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        executor.shutdown(wait=False)
         if recorder:
             for st in feeds.values():
                 recorder.close(st)

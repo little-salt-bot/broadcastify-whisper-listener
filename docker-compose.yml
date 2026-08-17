@@ -5,7 +5,7 @@ services:
     restart: unless-stopped
     environment:
       - TZ=America/New_York
-    command: ["41286", "40761", "24141", "33195", "--model", "medium", "--log-dir", "/app/logs", "--record-dir", "/app/recordings", "--record-max-gb", "3", "--feed-names", "41286:Bedford County,40761:Lynchburg Fire,24141:Campbell County,33195:Amherst County"]
+    command: ["41286", "40761", "24141", "33195", "--model", "small", "--log-dir", "/app/logs", "--record-dir", "/app/recordings", "--record-max-gb", "3", "--feed-names", "41286:Bedford County,40761:Lynchburg Fire,24141:Campbell County,33195:Amherst County"]
     deploy:
       resources:
         limits:
