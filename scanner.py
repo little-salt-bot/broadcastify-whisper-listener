@@ -31,7 +31,11 @@ import av
 import httpx
 import numpy as np
 import webrtcvad
-from faster_whisper import WhisperModel
+
+try:
+    from cohere_engine import CohereEngine
+except ImportError:  # whisper-only installs still work
+    CohereEngine = None
 
 SAMPLE_RATE = 16000
 FRAME_MS = 30
@@ -202,7 +206,13 @@ def main():
     ap = argparse.ArgumentParser(description="Transcribe Broadcastify scanner feeds")
     ap.add_argument("feed_ids", nargs="+", type=int,
                     help="Broadcastify feed IDs, e.g. 41286 1 32602")
+    ap.add_argument("--engine", default="cohere", choices=["cohere", "whisper"],
+                    help="ASR engine: cohere (Cohere Transcribe 2 nano, ONNX int8) or whisper")
     ap.add_argument("--model", default="small", help="Whisper model size (tiny/base/small/medium)")
+    ap.add_argument("--threads", type=int, default=4, help="ONNX threads for the cohere engine")
+    ap.add_argument("--transcript-mode", default="clean", choices=["clean", "verbatim"],
+                    help="cohere: clean drops um/uh, verbatim keeps them")
+    ap.add_argument("--language", default="en", help="cohere: language token (en, es, fr, ...)")
     ap.add_argument("--device", default="auto", help="auto/cpu/cuda")
     ap.add_argument("--log-dir", default="logs", help="directory for per-feed log files")
     ap.add_argument("--feed-names", default="",
@@ -226,7 +236,18 @@ def main():
 
     os.makedirs(args.log_dir, exist_ok=True)
 
-    model = WhisperModel(args.model, device=args.device, compute_type="int8")
+    model = None
+    if args.engine == "cohere":
+        if CohereEngine is None:
+            raise SystemExit("--engine cohere needs cohere_engine.py + onnxruntime + tokenizers")
+        engine = CohereEngine(threads=args.threads, mode=args.transcript_mode,
+                              language=args.language)
+        print(f"engine: cohere-transcribe-2.0-nano int8, {args.threads} threads", flush=True)
+    else:
+        from faster_whisper import WhisperModel
+        model = WhisperModel(args.model, device=args.device, compute_type="int8")
+        engine = None
+        print(f"engine: whisper {args.model}", flush=True)
     vad = webrtcvad.Vad(1)  # sensitivity 1 (less aggressive on noise)
 
     # Thread pool for transcriptions — feeds keep polling while Whisper works
@@ -234,23 +255,26 @@ def main():
 
     def transcribe(feed_id: int, audio: bytes, stream_ts: datetime.datetime,
                    rec_chunk: str = None, rec_offset: int = 0):
-        samples = np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
-        segments, _ = model.transcribe(samples, beam_size=1, vad_filter=True,
-                                       vad_parameters={'threshold': 0.5,
-                                                      'min_silence_duration_ms': 500})
-        segs = list(segments)
-        text = " ".join(s.text.strip() for s in segs).strip()
-        # Confidence: whisper exposes avg_logprob (per-token, closer to 0 =
-        # higher confidence) and no_speech_prob (0-1, how likely it's noise).
-        # Average logprob across segments, mapped to a 0-100 confidence.
-        if segs:
-            avg_lp = sum(s.avg_logprob for s in segs) / len(segs)
-            ns = max(s.no_speech_prob for s in segs)
+        if engine is not None:
+            text, conf = engine.transcribe(audio)
         else:
-            avg_lp, ns = 0.0, 0.0
-        # logprob -1.0 ~ 0.0 roughly maps to confidence 0-100; penalize
-        # strongly when the model thinks there's no speech.
-        conf = max(0.0, min(100.0, 100.0 * (1.0 + avg_lp) * (1.0 - ns)))
+            samples = np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
+            segments, _ = model.transcribe(samples, beam_size=1, vad_filter=True,
+                                           vad_parameters={'threshold': 0.5,
+                                                          'min_silence_duration_ms': 500})
+            segs = list(segments)
+            text = " ".join(s.text.strip() for s in segs).strip()
+            # Confidence: whisper exposes avg_logprob (per-token, closer to 0 =
+            # higher confidence) and no_speech_prob (0-1, how likely it's noise).
+            # Average logprob across segments, mapped to a 0-100 confidence.
+            if segs:
+                avg_lp = sum(s.avg_logprob for s in segs) / len(segs)
+                ns = max(s.no_speech_prob for s in segs)
+            else:
+                avg_lp, ns = 0.0, 0.0
+            # logprob -1.0 ~ 0.0 roughly maps to confidence 0-100; penalize
+            # strongly when the model thinks there's no speech.
+            conf = max(0.0, min(100.0, 100.0 * (1.0 + avg_lp) * (1.0 - ns)))
         if text:
             dur = len(audio) / (SAMPLE_RATE * 2)  # seconds of speech
             ts = stream_ts.strftime("%Y-%m-%d %H:%M:%S")

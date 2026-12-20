@@ -5,12 +5,14 @@ services:
     restart: unless-stopped
     environment:
       - TZ=America/New_York
-    command: ["41286", "40761", "24141", "33195", "--model", "small", "--log-dir", "/app/logs", "--record-dir", "/app/recordings", "--record-max-gb", "3", "--feed-names", "41286:Bedford County,40761:Lynchburg Fire,24141:Campbell County,33195:Amherst County"]
+      - COHERE_MODEL_DIR=/app/models
+    command: ["41286", "40761", "24141", "33195", "--engine", "cohere", "--threads", "2", "--log-dir", "/app/logs", "--record-dir", "/app/recordings", "--record-max-gb", "3", "--feed-names", "41286:Bedford County,40761:Lynchburg Fire,24141:Campbell County,33195:Amherst County"]
     deploy:
       resources:
         limits:
           cpus: "2.0"
     volumes:
+      - /home/cfrybot/onnx-work/onnx:/app/models:ro
       - bcfy-cache:/app/.cache
       - bcfy-logs:/app/logs
       - bcfy-recordings:/app/recordings
@@ -28,6 +30,7 @@ services:
     volumes:
       - bcfy-logs:/app/logs
       - bcfy-recordings:/app/recordings
+      - bcfy-cache:/app/.cache
     networks:
       - traefik-net
 
